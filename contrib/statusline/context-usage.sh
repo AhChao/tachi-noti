@@ -7,6 +7,8 @@
 # no API calls, one jq call per refresh.
 # Short code: the hex suffix of a derived name ("kickstart-one-61" -> "61"); a renamed session
 # shows its whole name. Nothing is shown when the registry has no entry for this session.
+# ctx % is tokens in context over the model's full window (falls back to Claude Code's own
+# used_percentage only when the token counts are missing).
 # Colours: under 30% green, 30-60% yellow, over 60% red (a starting point, tune to taste).
 
 sessions_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/sessions"
@@ -47,11 +49,14 @@ printf '%s' "$input" | jq -r --arg reg "$reg" '
         then ($entry.name | capture("-(?<c>[0-9a-f]+)$").c)
       else $entry.name end ) as $code
   | (.model.display_name // .model.id // null) as $model
-  | (.context_window.used_percentage | pct) as $ctx
   | (.context_window.context_window_size // null) as $size
   | ((.context_window.current_usage // null)
       | if . == null then null
         else (.input_tokens // 0) + (.cache_creation_input_tokens // 0) + (.cache_read_input_tokens // 0) end) as $used
+  # Percentage of the full model window, not context_window.used_percentage: with auto-compact
+  # on, that one is measured against the compact threshold (164k of 1M showed as 41%).
+  | ( if $used != null and $size != null and $size > 0 then ($used * 100 / $size | floor)
+      else (.context_window.used_percentage | pct) end ) as $ctx
   | (.rate_limits.five_hour.used_percentage | pct) as $h5
   | (.rate_limits.seven_day.used_percentage | pct) as $d7
   | [
