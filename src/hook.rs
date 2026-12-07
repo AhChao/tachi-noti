@@ -123,7 +123,12 @@ fn build_ctx(input: &HookInput, interactive: bool) -> state::Ctx {
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
-    let repo = gitinfo::detect(&cwd);
+    // Group by the project the session was opened in, not the current cwd:
+    // a `cd` in Bash moves the cwd into another repo for the rest of the
+    // session, which filed it under the wrong repo and focused the wrong
+    // window on click. cwd is kept for the row's subfolder hint.
+    let project = project_dir(std::env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from), &cwd);
+    let repo = gitinfo::detect(&project);
     // This entry point is the Claude rich-hook adapter: the agent identity is
     // known from the fact that a Claude hook invoked us.
     let agent = crate::agent::AgentId::Claude;
@@ -141,6 +146,12 @@ fn build_ctx(input: &HookInput, interactive: bool) -> state::Ctx {
         pid: focus::agent_ancestor_pid(agent),
         window,
     }
+}
+
+/// The session's project root: CLAUDE_PROJECT_DIR (set by Claude Code for
+/// hook commands) when it names a directory, else the event's cwd.
+fn project_dir(env_project: Option<PathBuf>, cwd: &Path) -> PathBuf {
+    env_project.filter(|p| !p.as_os_str().is_empty() && p.is_dir()).unwrap_or_else(|| cwd.to_path_buf())
 }
 
 /// One popup per dialog regardless of which event lands first: a session
@@ -501,6 +512,17 @@ mod tests {
 
     fn parse(json: &str) -> HookInput {
         serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn project_dir_prefers_where_the_session_started() {
+        let started = std::env::temp_dir();
+        let wandered = Path::new("/somewhere/else/after/cd");
+        assert_eq!(project_dir(Some(started.clone()), wandered), started);
+        // Unset, empty or stale values fall back to the event's cwd.
+        assert_eq!(project_dir(None, wandered), wandered);
+        assert_eq!(project_dir(Some(PathBuf::new()), wandered), wandered);
+        assert_eq!(project_dir(Some(PathBuf::from("/no/such/dir/tachi")), wandered), wandered);
     }
 
     #[test]
