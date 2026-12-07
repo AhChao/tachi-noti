@@ -49,6 +49,7 @@ fn status_word(s: &SessionState) -> &'static str {
         Status::Waiting => match s.waiting.as_ref().map(|w| w.kind) {
             Some(WaitKind::Plan) => "plan ready?",
             Some(WaitKind::Question) => "question?",
+            Some(WaitKind::Input) => "input?",
             Some(WaitKind::Permission) => "permission",
             Some(WaitKind::Idle) | None => "waiting",
         },
@@ -69,7 +70,11 @@ pub fn build_snapshot(states: Vec<SessionState>, now: u64) -> Snapshot {
         .into_iter()
         .filter(|s| now.saturating_sub(s.last_event_at) <= HIDE_AFTER_SECS)
         .map(|mut s| {
-            if s.status == Status::Running && now.saturating_sub(s.last_event_at) > RUNNING_STALE_SECS {
+            // A session parked on background work (a long background build)
+            // can be silent for an hour and still be working; with a recorded
+            // pid, a dead one is reaped by pid instead.
+            let parked = s.background && s.pid.is_some();
+            if s.status == Status::Running && !parked && now.saturating_sub(s.last_event_at) > RUNNING_STALE_SECS {
                 s.status = Status::Idle;
                 s.status_since = s.last_event_at;
                 s.task_started_at = None;
@@ -229,6 +234,7 @@ mod tests {
             waiting: None,
             pid: None,
             window: None,
+            background: false,
         }
     }
 
@@ -300,24 +306,25 @@ mod tests {
     fn waiting_rows_show_semantics() {
         use crate::state::{WaitKind, WaitingInfo};
         let mut s = session("abcdef", "/r/p", Status::Waiting, 100);
-        s.waiting = Some(WaitingInfo { kind: WaitKind::Plan, detail: Some("plan ready — approve?".into()) });
+        s.waiting = Some(WaitingInfo::new(WaitKind::Plan, Some("plan ready — approve?".into())));
         let snap = build_snapshot(vec![s.clone()], 160);
         let row = &snap.groups[0].rows[0];
         assert!(row.label.starts_with("plan ready? 2m00s"), "label was: {}", row.label);
         assert_eq!(row.tooltip.as_deref(), Some("plan ready — approve?"));
 
-        s.waiting = Some(WaitingInfo {
-            kind: WaitKind::Permission,
-            detail: Some("cargo install --path . --features bar".into()),
-        });
+        s.waiting = Some(WaitingInfo::new(WaitKind::Permission, Some("cargo install --path . --features bar".into())));
         let snap = build_snapshot(vec![s.clone()], 160);
         let row = &snap.groups[0].rows[0];
         assert!(row.label.starts_with("permission"), "label was: {}", row.label);
         assert!(row.label.contains("cargo install --path . -\u{2026}"), "inline hint truncated: {}", row.label);
 
-        s.waiting = Some(WaitingInfo { kind: WaitKind::Question, detail: None });
-        let snap = build_snapshot(vec![s], 160);
+        s.waiting = Some(WaitingInfo::new(WaitKind::Question, None));
+        let snap = build_snapshot(vec![s.clone()], 160);
         assert!(snap.groups[0].rows[0].label.starts_with("question?"));
+
+        s.waiting = Some(WaitingInfo::new(WaitKind::Input, Some("github: sign in".into())));
+        let snap = build_snapshot(vec![s], 160);
+        assert!(snap.groups[0].rows[0].label.starts_with("input?"));
     }
 
     #[test]
@@ -391,5 +398,18 @@ mod tests {
         assert_eq!(snap.idle, 1);
         let labels: Vec<&str> = snap.groups[0].rows.iter().map(|r| r.label.split(' ').next().unwrap()).collect();
         assert!(labels.contains(&"idle"));
+    }
+
+    #[test]
+    fn quiet_session_parked_on_background_work_stays_running() {
+        let now = 100_000;
+        let mut s = session("bg", "/r/p", Status::Running, now - RUNNING_STALE_SECS - 600);
+        s.background = true;
+        s.pid = Some(4242);
+        let snap = build_snapshot(vec![s.clone()], now);
+        assert_eq!(snap.running, 1, "a 40-minute background build is still work");
+        // Without a pid nothing else would ever reap it: demote as before.
+        s.pid = None;
+        assert_eq!(build_snapshot(vec![s], now).running, 0);
     }
 }

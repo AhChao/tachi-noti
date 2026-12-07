@@ -229,6 +229,7 @@ mod tests {
             waiting: None,
             pid: None,
             window: None,
+            background: false,
         }
     }
 

@@ -4,6 +4,8 @@ use serde::Deserialize;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+mod turn;
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Deserialize, Default)]
@@ -23,6 +25,29 @@ pub struct HookInput {
     /// Stop hook. Absent on Claude Code versions that don't emit it (→ None).
     #[serde(default)]
     pub background_tasks: Option<Vec<BackgroundTask>>,
+    /// Set when the hook fired inside a subagent or in-process teammate;
+    /// absent in the main conversation.
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    /// PostToolUseFailure: the tool failed because the turn was interrupted
+    /// (the Interrupt event covers that case).
+    #[serde(default)]
+    pub is_interrupt: Option<bool>,
+    /// StopFailure: rate_limit, server_error, max_output_tokens, ...
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub last_assistant_message: Option<String>,
+    /// Elicitation: the MCP server asking.
+    #[serde(default)]
+    pub mcp_server_name: Option<String>,
+}
+
+impl HookInput {
+    /// The agent this hook fired in (see state::WaitingInfo::owner).
+    pub fn owner(&self) -> String {
+        self.agent_id.clone().unwrap_or_else(|| state::MAIN_AGENT.to_string())
+    }
 }
 
 /// One entry of the Stop hook's `background_tasks` array. Only `status` is
@@ -38,6 +63,15 @@ pub fn run() -> Result<()> {
     std::io::stdin().read_to_string(&mut raw)?;
     let input: HookInput = serde_json::from_str(&raw).unwrap_or_default();
     let Some(event) = input.hook_event_name.as_deref() else { return Ok(()) };
+    // PreToolUse fires before every tool and blocks it until we return: for
+    // anything but AskUserQuestion, bail out on the cheap state read unless the
+    // session is idle (or unknown) — the only case where it carries news.
+    if event == "PreToolUse" && input.tool_name.as_deref() != Some("AskUserQuestion") {
+        let id = input.session_id.as_deref().unwrap_or("unknown");
+        if state::load(id).is_some_and(|s| s.status != state::Status::Idle) {
+            return Ok(());
+        }
+    }
     let cfg = config::load();
     let ctx = build_ctx(&input, matches!(event, "UserPromptSubmit" | "SessionStart"));
 
@@ -55,8 +89,20 @@ pub fn run() -> Result<()> {
         "Notification" => on_notification(&input, &cfg, &ctx),
         "PermissionRequest" => on_permission_request(&input, &cfg, &ctx),
         "PreToolUse" => on_pre_tool_use(&input, &cfg, &ctx),
-        "PostToolUse" => {
-            transition(&ctx, state::Event::PostToolUse { tool_name: input.tool_name.as_deref() });
+        // A failed or denied call is over just like a successful one: the
+        // dialog that preceded it is answered. An interrupt-caused failure is
+        // left to the Interrupt event, which ends the turn.
+        "PostToolUseFailure" if input.is_interrupt == Some(true) => Ok(()),
+        "PostToolUse" | "PostToolUseFailure" | "PermissionDenied" => {
+            let owner = input.owner();
+            transition(&ctx, state::Event::PostToolUse { tool_name: input.tool_name.as_deref(), owner: Some(&owner) });
+            Ok(())
+        }
+        "Interrupt" => turn::on_interrupt(&input, &ctx),
+        "StopFailure" => turn::on_stop_failure(&input, &cfg, &ctx),
+        "Elicitation" => turn::on_elicitation(&input, &cfg, &ctx),
+        "ElicitationResult" => {
+            transition(&ctx, state::Event::InputAnswered);
             Ok(())
         }
         "SessionEnd" => {
@@ -175,20 +221,27 @@ fn on_stop(input: &HookInput, cfg: &config::Config, ctx: &state::Ctx) -> Result<
 fn on_notification(input: &HookInput, cfg: &config::Config, ctx: &state::Ctx) -> Result<()> {
     // The installed matcher already filters, but stay defensive in case the
     // hook is registered with a broader matcher.
-    let info = match input.notification_type.as_deref() {
-        Some("permission_prompt") | None => {
+    let kind = match input.notification_type.as_deref() {
+        // worker_permission_prompt = an agent-team worker needs a permission
+        // this session's user must grant.
+        Some("permission_prompt" | "worker_permission_prompt") | None => {
             // In bypass mode the prompt resolves itself — a popup and a
             // Waiting state would both be false alarms.
             if input.permission_mode.as_deref() == Some("bypassPermissions") {
                 return Ok(());
             }
-            state::WaitingInfo { kind: state::WaitKind::Permission, detail: input.message.clone() }
+            state::WaitKind::Permission
         }
+        // Fallback for the Elicitation hook (an MCP form or URL to open).
+        Some("elicitation_dialog" | "elicitation_url_dialog") => state::WaitKind::Input,
         // idle_prompt = the turn already finished and the user just hasn't
         // replied. That's ⚪ free capacity, not 🟡 blocked — turning it yellow
         // (plus a popup) made every finished session scream for attention.
         Some(_) => return Ok(()),
     };
+    // Notification may not say which agent asked; an unknown owner lets any
+    // tool result end the wait (the Waiting merge keeps a known owner).
+    let info = state::WaitingInfo::new(kind, input.message.clone()).owned_by(input.agent_id.clone());
     // State first: suppressing the popup must not suppress the Waiting state.
     // Notification is the legacy fallback source — it must not overwrite the
     // richer PermissionRequest detail, nor re-announce the same dialog.
@@ -218,7 +271,7 @@ fn on_notification(input: &HookInput, cfg: &config::Config, ctx: &state::Ctx) ->
 /// false alert. Also the only voice plan approval has when Notification stays
 /// silent for it.
 fn on_permission_request(input: &HookInput, cfg: &config::Config, ctx: &state::Ctx) -> Result<()> {
-    let info = permission_wait_info(input);
+    let info = permission_wait_info(input).owned_by(Some(input.owner()));
     let kind = info.kind;
     let detail = info.detail.clone();
     let applied = transition(ctx, state::Event::Waiting { info, authoritative: true });
@@ -246,7 +299,7 @@ fn on_permission_request(input: &HookInput, cfg: &config::Config, ctx: &state::C
 /// is being asked for. ExitPlanMode's dialog is the plan-approval prompt.
 fn permission_wait_info(input: &HookInput) -> state::WaitingInfo {
     if input.tool_name.as_deref() == Some("ExitPlanMode") {
-        return state::WaitingInfo { kind: state::WaitKind::Plan, detail: Some("plan ready — approve?".into()) };
+        return state::WaitingInfo::new(state::WaitKind::Plan, Some("plan ready — approve?".into()));
     }
     let detail = match (input.tool_name.as_deref(), &input.tool_input) {
         (Some("Bash"), Some(v)) => v["command"].as_str().map(|c| transcript::squash(c, 80)),
@@ -257,21 +310,24 @@ fn permission_wait_info(input: &HookInput) -> state::WaitingInfo {
         (Some(t), None) => Some(t.to_string()),
         _ => None,
     };
-    state::WaitingInfo { kind: state::WaitKind::Permission, detail }
+    state::WaitingInfo::new(state::WaitKind::Permission, detail)
 }
 
 /// AskUserQuestion never fires a Notification (the session waits silently),
 /// so this is both the state transition and the missing popup.
 fn on_pre_tool_use(input: &HookInput, cfg: &config::Config, ctx: &state::Ctx) -> Result<()> {
     if input.tool_name.as_deref() != Some("AskUserQuestion") {
-        return Ok(()); // defensive: matcher should already scope us
+        // Any other tool: a turn is in flight. Catching it here, before the
+        // tool runs, matters when that first tool is a long build.
+        transition(ctx, state::Event::ToolStart);
+        return Ok(());
     }
     let question = input
         .tool_input
         .as_ref()
         .and_then(|v| v["questions"][0]["question"].as_str())
         .map(str::to_string);
-    let info = state::WaitingInfo { kind: state::WaitKind::Question, detail: question.clone() };
+    let info = state::WaitingInfo::new(state::WaitKind::Question, question.clone()).owned_by(Some(input.owner()));
     let applied = transition(ctx, state::Event::Waiting { info, authoritative: true });
     if applied.was_recently_waiting {
         return Ok(());
@@ -394,7 +450,7 @@ pub fn run_doctor() -> Result<()> {
                 println!("settings {scope:7}: {} [{}]", path.display(), events.join(", "));
                 let missing = settings::missing_events(&path);
                 if !missing.is_empty() {
-                    println!("                  run 'tachi-noti install' to add: {}", missing.join(", "));
+                    println!("                  run 'tachi-noti install' to add/update: {}", missing.join(", "));
                 }
             }
         } else {

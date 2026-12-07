@@ -55,7 +55,7 @@ pub fn ingest(event: Option<&str>) -> Result<()> {
         }
         Some("tool") => {
             let tool = payload.tool_call.as_ref().and_then(|t| t.name.as_deref());
-            hook::transition(&ctx, state::Event::PostToolUse { tool_name: tool });
+            hook::transition(&ctx, state::Event::PostToolUse { tool_name: tool, owner: None });
         }
         Some("stop") => {
             hook::transition(&ctx, state::Event::Stop { background_running: false });

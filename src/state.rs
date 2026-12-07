@@ -47,12 +47,37 @@ pub struct SessionState {
     /// suppression work per window. None where the platform has no tokens.
     #[serde(default)]
     pub window: Option<String>,
+    /// The last Stop reported background tasks still running: the session may
+    /// go quiet for a long time (a long background build) while still working,
+    /// so the bar must not demote it as a stale "running".
+    #[serde(default)]
+    pub background: bool,
 }
+
+/// The agent a hook fired in: the main conversation, or a subagent /
+/// in-process teammate identified by its `agent_id`.
+pub const MAIN_AGENT: &str = "main";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct WaitingInfo {
     pub kind: WaitKind,
     pub detail: Option<String>,
+    /// Which agent is blocked (MAIN_AGENT or a subagent's agent_id). None =
+    /// unknown (the Notification fallback carries no agent) — then any agent's
+    /// tool result may end the wait, as before agent ids existed.
+    #[serde(default)]
+    pub owner: Option<String>,
+}
+
+impl WaitingInfo {
+    pub fn new(kind: WaitKind, detail: Option<String>) -> Self {
+        WaitingInfo { kind, detail, owner: None }
+    }
+
+    pub fn owned_by(mut self, owner: Option<String>) -> Self {
+        self.owner = owner;
+        self
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
@@ -61,6 +86,9 @@ pub enum WaitKind {
     Permission,
     Plan,
     Question,
+    /// An MCP server asked the user to fill in a form or open a URL
+    /// (elicitation). Ends only on ElicitationResult or the turn ending.
+    Input,
     /// Legacy: no longer produced (idle_prompt is ignored — a finished turn is
     /// free capacity, not a blocker). Kept so old state files still parse.
     Idle,
@@ -70,7 +98,7 @@ impl WaitKind {
     /// Signal specificity: a weaker signal must never overwrite a stronger one.
     fn rank(self) -> u8 {
         match self {
-            WaitKind::Plan | WaitKind::Question => 3,
+            WaitKind::Plan | WaitKind::Question | WaitKind::Input => 3,
             WaitKind::Permission => 2,
             WaitKind::Idle => 1,
         }
@@ -108,7 +136,19 @@ pub enum Event<'a> {
     /// `authoritative` = structured source (PermissionRequest/PreToolUse) that
     /// may overwrite an equal-rank detail; the generic Notification may not.
     Waiting { info: WaitingInfo, authoritative: bool },
-    PostToolUse { tool_name: Option<&'a str> },
+    /// Also PostToolUseFailure and PermissionDenied: the tool call is over
+    /// either way. `owner` = the agent the tool ran in (see WaitingInfo).
+    PostToolUse { tool_name: Option<&'a str>, owner: Option<&'a str> },
+    /// The user (or the system, e.g. a denied permission) stopped the turn.
+    /// Stop never fires for an interrupt.
+    Interrupt,
+    /// The turn ended on an API error; fires instead of Stop.
+    StopFailure,
+    /// ElicitationResult: the user answered (or dismissed) an MCP form.
+    InputAnswered,
+    /// PreToolUse for any tool but AskUserQuestion: only news when the
+    /// session looks idle (a turn started without UserPromptSubmit).
+    ToolStart,
 }
 
 pub struct Transition {
@@ -140,6 +180,7 @@ pub fn apply_event(prev: Option<SessionState>, ctx: &Ctx, ev: Event, now: u64, f
         waiting: None,
         pid: ctx.pid,
         window: ctx.window.clone(),
+        background: false,
     };
     // Refresh identity fields on every event (branch may change mid-session).
     let carry = |mut s: SessionState| {
@@ -182,8 +223,34 @@ pub fn apply_event(prev: Option<SessionState>, ctx: &Ctx, ev: Event, now: u64, f
         Event::PromptSubmit => {
             let mut s = set_status(prev.map(carry).unwrap_or_else(|| fresh(Status::Running)), Status::Running);
             s.task_started_at = Some(now);
+            s.background = false;
             Transition { save: Some(s), task_duration: None }
         }
+        Event::Interrupt => {
+            // A deliberate stop: no completion duration to report.
+            let mut s = set_status(prev.map(carry).unwrap_or_else(|| fresh(Status::Idle)), Status::Idle);
+            s.task_started_at = None;
+            s.background = false;
+            Transition { save: Some(s), task_duration: None }
+        }
+        Event::StopFailure => {
+            let mut s = set_status(prev.map(carry).unwrap_or_else(|| fresh(Status::Idle)), Status::Idle);
+            let duration = s
+                .task_started_at
+                .and_then(|start| now.checked_sub(start))
+                .filter(|secs| *secs <= MAX_TASK_SECS)
+                .map(Duration::from_secs);
+            s.task_started_at = None;
+            s.background = false;
+            Transition { save: Some(s), task_duration: duration }
+        }
+        Event::InputAnswered => match prev {
+            Some(s) if s.status == Status::Waiting && s.waiting.as_ref().map(|w| w.kind) == Some(WaitKind::Input) => {
+                Transition { save: Some(set_status(carry(s), Status::Running)), task_duration: None }
+            }
+            Some(s) => Transition { save: Some(carry(s)), task_duration: None },
+            None => Transition { save: Some(fresh(Status::Running)), task_duration: None },
+        },
         Event::Stop { background_running } => {
             if background_running {
                 // The main turn yielded but background work is still running:
@@ -191,10 +258,12 @@ pub fn apply_event(prev: Option<SessionState>, ctx: &Ctx, ev: Event, now: u64, f
                 // green; a Waiting from a subagent's permission prompt stays
                 // yellow) and task_started_at, so the final Stop — after the
                 // background tasks drain — reports the full duration.
-                let s = prev.map(carry).unwrap_or_else(|| fresh(Status::Running));
+                let mut s = prev.map(carry).unwrap_or_else(|| fresh(Status::Running));
+                s.background = true;
                 return Transition { save: Some(s), task_duration: None };
             }
             let mut s = set_status(prev.map(carry).unwrap_or_else(|| fresh(Status::Idle)), Status::Idle);
+            s.background = false;
             let duration = s
                 .task_started_at
                 .and_then(|start| now.checked_sub(start))
@@ -219,15 +288,32 @@ pub fn apply_event(prev: Option<SessionState>, ctx: &Ctx, ev: Event, now: u64, f
             };
             Transition { save: Some(s), task_duration: None }
         }
-        Event::PostToolUse { tool_name } => match prev {
+        Event::ToolStart => match prev {
+            Some(s) if s.status == Status::Idle => {
+                let mut s = set_status(carry(s), Status::Running);
+                s.task_started_at = Some(now);
+                Transition { save: Some(s), task_duration: None }
+            }
+            Some(_) => Transition { save: None, task_duration: None },
+            None => {
+                let mut s = fresh(Status::Running);
+                s.task_started_at = Some(now);
+                Transition { save: Some(s), task_duration: None }
+            }
+        },
+        Event::PostToolUse { tool_name, owner } => match prev {
             Some(s) if s.status == Status::Waiting => {
                 // Plan/question waits end only when their own tool completes
                 // (a parallel subagent's tool result must not clear them);
-                // permission waits end on any tool completing.
-                let resolved = match s.waiting.as_ref().map(|w| w.kind) {
-                    Some(WaitKind::Plan) => tool_name == Some("ExitPlanMode"),
-                    Some(WaitKind::Question) => tool_name == Some("AskUserQuestion"),
-                    _ => true,
+                // MCP input waits only on ElicitationResult. A permission wait
+                // ends when a tool of the blocked agent completes — another
+                // agent's result says nothing about that dialog.
+                let resolved = match s.waiting.as_ref() {
+                    Some(w) if w.kind == WaitKind::Plan => tool_name == Some("ExitPlanMode"),
+                    Some(w) if w.kind == WaitKind::Question => tool_name == Some("AskUserQuestion"),
+                    Some(w) if w.kind == WaitKind::Input => false,
+                    Some(w) => w.owner.as_deref().is_none_or(|o| owner.is_none() || owner == Some(o)),
+                    None => true,
                 };
                 if resolved {
                     let s = set_status(carry(s), Status::Running);
@@ -235,6 +321,16 @@ pub fn apply_event(prev: Option<SessionState>, ctx: &Ctx, ev: Event, now: u64, f
                 } else {
                     Transition { save: Some(carry(s)), task_duration: None }
                 }
+            }
+            Some(s) if s.status == Status::Idle => {
+                // A tool ran, so a turn is in flight even though no prompt was
+                // submitted: `!` bash output fed back to the model, a background
+                // task's completion notification, /loop or cron wakeups all
+                // start a turn without UserPromptSubmit. Staying Idle here
+                // showed a working session as free capacity.
+                let mut s = set_status(carry(s), Status::Running);
+                s.task_started_at = Some(now);
+                Transition { save: Some(s), task_duration: None }
             }
             Some(s) if file_age_secs.map(|a| a >= HEARTBEAT_SECS).unwrap_or(true) => {
                 Transition { save: Some(carry(s)), task_duration: None }
@@ -357,6 +453,9 @@ pub fn format_duration(d: Duration) -> String {
 }
 
 #[cfg(test)]
+mod turn_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -435,7 +534,7 @@ mod tests {
         assert_eq!(s.task_started_at, Some(110), "waiting keeps the task in flight");
         assert_eq!(s.waiting.as_ref().unwrap().detail.as_deref(), Some("cargo test"));
 
-        let t = apply_event(Some(s), &c, Event::PostToolUse { tool_name: Some("Bash") }, 160, Some(0));
+        let t = apply_event(Some(s), &c, Event::PostToolUse { tool_name: Some("Bash"), owner: Some(MAIN_AGENT) }, 160, Some(0));
         let s = t.save.unwrap();
         assert_eq!(s.status, Status::Running, "answered permission resumes running");
         assert_eq!(s.waiting, None, "leaving Waiting clears the reason");
@@ -472,14 +571,14 @@ mod tests {
     fn post_tool_use_heartbeat_throttles() {
         let c = ctx("s4");
         let s = apply_event(None, &c, Event::PromptSubmit, 100, None).save.unwrap();
-        let t = apply_event(Some(s.clone()), &c, Event::PostToolUse { tool_name: Some("Read") }, 130, Some(10));
+        let t = apply_event(Some(s.clone()), &c, Event::PostToolUse { tool_name: Some("Read"), owner: Some(MAIN_AGENT) }, 130, Some(10));
         assert!(t.save.is_none(), "fresh file: no write");
-        let t = apply_event(Some(s), &c, Event::PostToolUse { tool_name: Some("Read") }, 200, Some(90));
+        let t = apply_event(Some(s), &c, Event::PostToolUse { tool_name: Some("Read"), owner: Some(MAIN_AGENT) }, 200, Some(90));
         assert!(t.save.is_some(), "old file: heartbeat write");
     }
 
     fn wait(kind: WaitKind, detail: Option<&str>) -> WaitingInfo {
-        WaitingInfo { kind, detail: detail.map(str::to_string) }
+        WaitingInfo::new(kind, detail.map(str::to_string))
     }
 
     /// Weak (Notification-style) waiting event.
@@ -534,11 +633,11 @@ mod tests {
         let c = ctx("s7");
         let s = apply_event(None, &c, waiting_auth(WaitKind::Plan, None), 100, None).save.unwrap();
         // A parallel subagent's Bash result must not clear the plan-approval wait.
-        let s = apply_event(Some(s), &c, Event::PostToolUse { tool_name: Some("Bash") }, 110, Some(0)).save.unwrap();
+        let s = apply_event(Some(s), &c, Event::PostToolUse { tool_name: Some("Bash"), owner: Some(MAIN_AGENT) }, 110, Some(0)).save.unwrap();
         assert_eq!(s.status, Status::Waiting);
         assert_eq!(s.waiting.as_ref().unwrap().kind, WaitKind::Plan);
         // Its own tool completing does clear it.
-        let s = apply_event(Some(s), &c, Event::PostToolUse { tool_name: Some("ExitPlanMode") }, 120, Some(0))
+        let s = apply_event(Some(s), &c, Event::PostToolUse { tool_name: Some("ExitPlanMode"), owner: Some(MAIN_AGENT) }, 120, Some(0))
             .save
             .unwrap();
         assert_eq!(s.status, Status::Running);
@@ -604,6 +703,63 @@ mod tests {
         let t = apply_event(Some(s), &c, Event::Stop { background_running: false }, 400, Some(0));
         assert_eq!(t.save.unwrap().status, Status::Idle);
         assert_eq!(t.task_duration, Some(Duration::from_secs(300)));
+    }
+
+    #[test]
+    fn tool_activity_wakes_an_idle_session_without_a_prompt() {
+        // Real case: turn ends (Idle), then the user runs `! some.sh`; the
+        // output starts a model turn with no UserPromptSubmit.
+        let c = ctx("wake1");
+        let s = apply_event(None, &c, Event::PromptSubmit, 100, None).save.unwrap();
+        let s = apply_event(Some(s), &c, Event::Stop { background_running: false }, 200, Some(0)).save.unwrap();
+        assert_eq!(s.status, Status::Idle);
+
+        // Even a fresh file (inside the heartbeat throttle) must flip.
+        let t = apply_event(Some(s), &c, Event::PostToolUse { tool_name: Some("Bash"), owner: Some(MAIN_AGENT) }, 900, Some(5));
+        let s = t.save.expect("idle -> running must be written");
+        assert_eq!(s.status, Status::Running);
+        assert_eq!(s.status_since, 900);
+        assert_eq!(s.task_started_at, Some(900));
+
+        // The Stop that ends the woken turn reports its duration.
+        let t = apply_event(Some(s), &c, Event::Stop { background_running: false }, 960, Some(0));
+        assert_eq!(t.save.unwrap().status, Status::Idle);
+        assert_eq!(t.task_duration, Some(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn tool_start_wakes_idle_before_the_tool_finishes() {
+        let c = ctx("wake3");
+        let s = apply_event(None, &c, Event::SessionStart { source: Some("startup") }, 100, None).save.unwrap();
+        let s = apply_event(Some(s), &c, Event::ToolStart, 500, Some(0)).save.expect("idle -> running");
+        assert_eq!(s.status, Status::Running);
+        assert_eq!(s.task_started_at, Some(500));
+        // The matching PostToolUse must not restart the clock.
+        let s = apply_event(Some(s), &c, Event::PostToolUse { tool_name: Some("Bash"), owner: Some(MAIN_AGENT) }, 800, Some(300))
+            .save
+            .unwrap();
+        assert_eq!(s.task_started_at, Some(500));
+    }
+
+    #[test]
+    fn tool_start_leaves_running_and_waiting_alone() {
+        let c = ctx("wake4");
+        let s = apply_event(None, &c, Event::PromptSubmit, 100, None).save.unwrap();
+        assert!(apply_event(Some(s), &c, Event::ToolStart, 110, Some(0)).save.is_none());
+        let s = apply_event(None, &c, waiting_auth(WaitKind::Plan, None), 100, None).save.unwrap();
+        assert!(apply_event(Some(s), &c, Event::ToolStart, 110, Some(0)).save.is_none(), "a plan wait stays yellow");
+    }
+
+    #[test]
+    fn tool_activity_keeps_running_task_start() {
+        let c = ctx("wake2");
+        let s = apply_event(None, &c, Event::PromptSubmit, 100, None).save.unwrap();
+        let s = apply_event(Some(s), &c, Event::PostToolUse { tool_name: Some("Read"), owner: Some(MAIN_AGENT) }, 300, Some(90))
+            .save
+            .unwrap();
+        assert_eq!(s.status, Status::Running);
+        assert_eq!(s.task_started_at, Some(100), "an already-running task keeps its start");
+        assert_eq!(s.status_since, 100);
     }
 
     #[test]

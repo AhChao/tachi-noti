@@ -10,15 +10,31 @@ pub enum Scope {
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const EVENTS: [(&str, Option<&str>); 8] = [
+const EVENTS: [(&str, Option<&str>); 14] = [
     ("Stop", None),
-    ("Notification", Some("permission_prompt|idle_prompt")),
+    // idle_prompt is not listed: a finished turn is free capacity, not a wait.
+    (
+        "Notification",
+        Some("permission_prompt|worker_permission_prompt|elicitation_dialog|elicitation_url_dialog"),
+    ),
     ("UserPromptSubmit", None),
     ("SessionStart", None),
     ("SessionEnd", None),
     ("PostToolUse", None),
     ("PermissionRequest", None),
-    ("PreToolUse", Some("AskUserQuestion")),
+    // Every tool: AskUserQuestion is the question wait, and any other tool on
+    // an idle session means a turn started without UserPromptSubmit.
+    ("PreToolUse", None),
+    // Turn endings Stop never reports (Interrupt needs Claude Code 2.1.335+;
+    // older versions ignore unknown events with a warning).
+    ("Interrupt", None),
+    ("StopFailure", None),
+    // A failed or denied tool call answers its permission dialog too.
+    ("PostToolUseFailure", None),
+    ("PermissionDenied", None),
+    // MCP forms / URLs the user must complete.
+    ("Elicitation", None),
+    ("ElicitationResult", None),
 ];
 
 fn settings_path(scope: Scope) -> Result<PathBuf> {
@@ -148,7 +164,10 @@ fn write_atomic(path: &Path, root: &Value) -> Result<()> {
 }
 
 /// Append our hook groups for each event, preserving everything already there.
-/// Returns the list of events that were newly added (empty = already installed).
+/// An existing group of ours whose matcher no longer matches EVENTS (an older
+/// install) is corrected, but only when the group holds nothing but our hook —
+/// a shared group's matcher belongs to the other hooks too.
+/// Returns the events that were added or updated (empty = already installed).
 pub fn merge_install(root: &mut Value, command: &str) -> Result<Vec<String>> {
     if !root.is_object() {
         return Err("settings root is not a JSON object".into());
@@ -171,7 +190,16 @@ pub fn merge_install(root: &mut Value, command: &str) -> Result<Vec<String>> {
         let Some(arr) = arr.as_array_mut() else {
             return Err(format!("hooks.{event} exists but is not an array").into());
         };
-        if arr.iter().any(is_ours) {
+        if let Some(group) = arr.iter_mut().find(|g| is_ours(g)) {
+            if matcher_is_stale(group, matcher) && only_ours(group) {
+                match matcher {
+                    Some(m) => group["matcher"] = json!(m),
+                    None => {
+                        group.as_object_mut().map(|o| o.remove("matcher"));
+                    }
+                }
+                added.push(format!("{event} (matcher updated)"));
+            }
             continue;
         }
         let mut group = json!({
@@ -184,6 +212,16 @@ pub fn merge_install(root: &mut Value, command: &str) -> Result<Vec<String>> {
         added.push(event.to_string());
     }
     Ok(added)
+}
+
+fn matcher_is_stale(group: &Value, want: Option<&str>) -> bool {
+    // An empty-string matcher means "all tools", same as an absent one.
+    let have = group.get("matcher").and_then(|m| m.as_str()).filter(|m| !m.is_empty());
+    have != want
+}
+
+fn only_ours(group: &Value) -> bool {
+    group["hooks"].as_array().map(|hooks| hooks.len() == 1).unwrap_or(false) && is_ours(group)
 }
 
 /// Remove only our entries; drop groups/events that become empty.
@@ -275,17 +313,24 @@ pub fn installed_events(path: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Events from the current EVENTS set not yet present in this settings file
-/// (after an upgrade, prompts the user to re-run install).
+/// Events from the current EVENTS set not yet present in this settings file,
+/// or present with an outdated matcher (after an upgrade, prompts the user to
+/// re-run install).
 pub fn missing_events(path: &Path) -> Vec<String> {
-    let installed = installed_events(path);
-    if installed.is_empty() {
+    let Ok(root) = read_settings(path) else { return vec![] };
+    if installed_events(path).is_empty() {
         return vec![]; // not installed at all — different message
     }
     EVENTS
         .iter()
-        .filter(|(event, _)| !installed.iter().any(|e| e == event))
-        .map(|(event, _)| event.to_string())
+        .filter_map(|(event, matcher)| {
+            let ours = root["hooks"][event].as_array().and_then(|arr| arr.iter().find(|g| is_ours(g)));
+            match ours {
+                None => Some(event.to_string()),
+                Some(g) if matcher_is_stale(g, *matcher) => Some(format!("{event} (matcher)")),
+                Some(_) => None,
+            }
+        })
         .collect()
 }
 
@@ -322,9 +367,10 @@ mod tests {
         })
     }
 
-    const ALL_EVENTS: [&str; 8] = [
+    const ALL_EVENTS: [&str; 14] = [
         "Stop", "Notification", "UserPromptSubmit", "SessionStart", "SessionEnd", "PostToolUse",
-        "PermissionRequest", "PreToolUse",
+        "PermissionRequest", "PreToolUse", "Interrupt", "StopFailure", "PostToolUseFailure",
+        "PermissionDenied", "Elicitation", "ElicitationResult",
     ];
 
     #[test]
@@ -332,7 +378,10 @@ mod tests {
         let mut root = json!({});
         let added = merge_install(&mut root, CMD).unwrap();
         assert_eq!(added, ALL_EVENTS.to_vec());
-        assert_eq!(root["hooks"]["Notification"][0]["matcher"], "permission_prompt|idle_prompt");
+        assert_eq!(
+            root["hooks"]["Notification"][0]["matcher"],
+            "permission_prompt|worker_permission_prompt|elicitation_dialog|elicitation_url_dialog"
+        );
         assert_eq!(root["hooks"]["Stop"][0]["hooks"][0]["command"], CMD);
         assert!(root["hooks"]["Stop"][0].get("matcher").is_none());
     }
@@ -393,8 +442,50 @@ mod tests {
             }
         });
         let added = merge_install(&mut root, CMD).unwrap();
-        assert_eq!(added, vec!["SessionStart", "SessionEnd", "PostToolUse", "PermissionRequest", "PreToolUse"]);
+        assert_eq!(
+            added,
+            vec![
+                "Notification (matcher updated)",
+                "SessionStart",
+                "SessionEnd",
+                "PostToolUse",
+                "PermissionRequest",
+                "PreToolUse",
+                "Interrupt",
+                "StopFailure",
+                "PostToolUseFailure",
+                "PermissionDenied",
+                "Elicitation",
+                "ElicitationResult",
+            ]
+        );
         assert_eq!(root["hooks"]["Stop"].as_array().unwrap().len(), 1, "old group untouched");
+        assert!(root["hooks"]["PreToolUse"][0].get("matcher").is_none(), "every tool");
+    }
+
+    #[test]
+    fn install_widens_old_pre_tool_use_matcher() {
+        let mut root = json!({ "hooks": {} });
+        merge_install(&mut root, CMD).unwrap();
+        // An older install scoped PreToolUse to AskUserQuestion only.
+        root["hooks"]["PreToolUse"][0]["matcher"] = json!("AskUserQuestion");
+        let added = merge_install(&mut root, CMD).unwrap();
+        assert_eq!(added, vec!["PreToolUse (matcher updated)"]);
+        assert!(root["hooks"]["PreToolUse"][0].get("matcher").is_none());
+        assert!(merge_install(&mut root, CMD).unwrap().is_empty(), "idempotent after upgrade");
+    }
+
+    #[test]
+    fn shared_group_matcher_is_left_alone() {
+        let mut root = json!({ "hooks": { "PreToolUse": [{
+            "matcher": "AskUserQuestion",
+            "hooks": [
+                { "type": "command", "command": "other-tool guard" },
+                { "type": "command", "command": CMD }
+            ]
+        }] } });
+        let added = merge_install(&mut root, CMD).unwrap();
+        assert!(!added.iter().any(|e| e.starts_with("PreToolUse")));
         assert_eq!(root["hooks"]["PreToolUse"][0]["matcher"], "AskUserQuestion");
     }
 
