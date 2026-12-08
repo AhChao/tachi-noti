@@ -107,8 +107,10 @@ impl AgentId {
                 exec_names: &["codex"],
                 path_markers: &["codex"],
             },
+            // The installer drops a native binary named `agy` in ~/.local/bin,
+            // a path with no "antigravity" component in it.
             AgentId::Antigravity => HostPatterns {
-                exec_names: &["antigravity"],
+                exec_names: &["agy", "antigravity"],
                 path_markers: &["antigravity"],
             },
         }
@@ -192,6 +194,9 @@ mod tests {
         // The Antigravity *IDE* (Electron app) is not a CLI host.
         assert!(!AgentId::Claude.matches_host(Path::new("/Applications/Antigravity IDE.app/Contents/MacOS/Electron")));
         assert!(!AgentId::Antigravity.matches_host(Path::new("/Applications/Antigravity IDE.app/Contents/MacOS/Electron")));
+        // The CLI installs as a bare `agy` binary.
+        assert!(AgentId::Antigravity.matches_host(Path::new("/Users/x/.local/bin/agy")));
+        assert!(!AgentId::Claude.matches_host(Path::new("/Users/x/.local/bin/agy")));
     }
 
     #[test]
