@@ -123,7 +123,7 @@ Differences from macOS, by design of the platform:
 
 ## Model and usage line in Claude Code
 
-Optional. `contrib/statusline/context-usage.sh` prints one line at the bottom of Claude Code:
+Optional. `contrib/statusline/context-usage.sh` prints one line at the bottom of Claude Code (and of the Antigravity CLI, [below](#the-same-line-in-the-antigravity-cli-agy)):
 
 ```
 61 · Opus 5.5 · ctx 34% (346k/1M) · 5h 72% 1h29m · 7d 41%
@@ -165,6 +165,26 @@ The session's short code comes first: the suffix of the name Claude Code gives t
 3. **Restart Claude Code.** On Windows open it from a new terminal, so the `jq` that winget just put on the PATH is visible to it.
 
 If the line shows only `ctx --`, `jq` is missing from the PATH Claude Code sees, or the session has not reported usage yet (right after starting).
+
+### The same line in the Antigravity CLI (agy)
+
+agy passes its custom status line the same JSON shape Claude Code does, so the same script renders there too:
+
+```
+37c1860b · Gemini 4 Hydrogen (High) · ctx 7% (80k/1M) · 7d 34%
+```
+
+The short code is the first 8 characters of the conversation ID (what `/resume` accepts), and the usage part shows one entry per agy quota bucket (`gemini-weekly` reads as `7d`), with the time to reset once it passes 60%. In `~/.gemini/antigravity-cli/settings.json`, call the script directly, without the `tachi-noti statusline` stage (that stage records Claude Code's plan usage for Tachi Bar):
+
+```json
+"statusLine": {
+  "type": "command",
+  "command": "bash ~/.claude/statusline/context-usage.sh",
+  "enabled": true
+}
+```
+
+Add `"stack_with_default": true` to keep agy's own status line above it. agy picks the change up on its next start.
 
 ## Updating
 
