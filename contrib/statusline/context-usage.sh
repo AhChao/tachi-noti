@@ -1,6 +1,6 @@
 #!/bin/bash
-# Status line for Claude Code and the Antigravity CLI (agy): session short code, current model,
-# context window fill, and plan usage. Both pass the same JSON shape on stdin; agy marks its
+# Status line for Claude Code and the Antigravity CLI (agy): session short code, current model
+# with its thinking effort, context window fill, and plan usage. Both pass the same JSON shape on stdin; agy marks its
 # payload with "product": "antigravity" and reports quota buckets instead of rate_limits.
 # Claude Code: chained after tachi-noti in ~/.claude/settings.json (symlink ~/.claude/statusline/context-usage.sh here):
 #   "command": "tachi-noti statusline --chain ~/.claude/statusline/context-usage.sh"
@@ -10,8 +10,8 @@
 # Reads only the JSON Claude Code passes on stdin plus Claude Code's own session registry
 # (<config dir>/sessions/*.json, which holds the name other sessions use to message this one);
 # no API calls, one jq call per refresh.
-# Short code: the hex suffix of a derived name ("kickstart-one-61" -> "61"); a renamed session
-# shows its whole name. Nothing is shown when the registry has no entry for this session.
+# Short code: the hex suffix of a derived name ("kickstart-one-61" -> "61"); a renamed or
+# auto-titled session shows its whole name. Nothing is shown when the registry has no entry for this session.
 # In agy the short code is the first 8 characters of conversation_id, the ID /resume accepts.
 # ctx % is tokens in context over the model's full window (falls back to Claude Code's own
 # used_percentage only when the token counts are missing).
@@ -66,6 +66,10 @@ printf '%s' "$input" | jq -r --arg reg "$reg" '
   | ( if $agy then ((.conversation_id // "") | if . == "" then null else .[0:8] end)
       else $cc_code end ) as $code
   | (.model.display_name // .model.id // null) as $model
+  # Bracket after the model: thinking effort, plus "fast" while /fast is on
+  # ("Opus 5.5(high - fast)", "Opus 5.5(fast)"); left off when neither is reported.
+  | ([ (.effort.level // empty), (if .fast_mode == true then "fast" else empty end) ]
+      | if length == 0 then null else join(" - ") end) as $effort
   # agy reports a 0 window for a moment while a resumed conversation loads: treat it as unknown.
   | (.context_window.context_window_size // null | if . == 0 then null else . end) as $size
   | ((.context_window.current_usage // null)
@@ -89,7 +93,8 @@ printf '%s' "$input" | jq -r --arg reg "$reg" '
       else [] end ) as $quota
   | [
       ( if $code == null then empty else "\u001b[1;35m\($code)\u001b[0m" end ),
-      ( if $model == null then empty else "\u001b[36m\($model)\u001b[0m" end ),
+      ( if $model == null then empty
+        else "\u001b[36m\($model)" + (if $effort == null then "" else "(\($effort))" end) + "\u001b[0m" end ),
       ( colour($ctx) + "ctx "
         + (if $ctx == null then "--" else "\($ctx)%" end)
         + (if $used != null and $size != null then " (\($used | human)/\($size | human))" else "" end)
