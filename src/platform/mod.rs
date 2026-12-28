@@ -19,6 +19,15 @@
 //! - `proc::ancestors(pid: u32, max: usize) -> Vec<u32>` — parents nearest
 //!   first, excluding `pid`; one consistent view of the process table
 //!
+//! **Process load** (`procload`) — raw counters behind `crate::load`:
+//! - `procload::list() -> Vec<ProcSample>` — every process we may inspect
+//! - `procload::env_session_id(pid: u32) -> Option<String>` — the session id
+//!   in its environment; None where the OS has no way to read it
+//! - `procload::is_shared_app(exe: &Path) -> bool` — an app that serves the
+//!   whole machine, never charged to the session that launched it
+//! - `procload::script_name(pid: u32) -> Option<String>` — the script an
+//!   interpreter runs; None where unknown
+//!
 //! **Host app** (`host`) — the app hosting a session (terminal / IDE). The id
 //! is opaque to callers and persisted in state files as `bundle_id`: a bundle
 //! identifier on macOS, the host executable's full path on Windows.

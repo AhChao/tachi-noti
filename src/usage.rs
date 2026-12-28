@@ -3,6 +3,7 @@
 //! the statusLine pipeline, persists `rate_limits`, and hands the bytes to
 //! whatever statusline the user already had.
 
+use crate::load::warning;
 use crate::state;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -209,11 +210,13 @@ fn window(v: &Value) -> Option<Window> {
 }
 
 /// Entry point for `tachi-noti statusline --chain CMD`: persist usage, then
-/// hand the untouched bytes to the chained command and mirror its output.
+/// hand the untouched bytes to the chained command and mirror its output. A
+/// heavy session's load warning goes along in the environment.
 pub fn run_statusline(chain: Option<&str>) -> i32 {
     use std::io::{Read, Write};
     let mut raw = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut raw);
+    let mut warning = None;
     if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
         // Keep the last raw payload for doctor/debugging (schema drift).
         let last = state::data_dir().join("statusline-last.json");
@@ -222,11 +225,15 @@ pub fn run_statusline(chain: Option<&str>) -> i32 {
             let _ = std::fs::rename(&tmp, &last);
         }
         save_from_statusline(&v);
+        warning = v["session_id"].as_str().and_then(warning::for_session);
     }
     let Some(cmd) = chain else { return 0 };
-    let child = crate::platform::shell::command(cmd)
-        .stdin(std::process::Stdio::piped())
-        .spawn();
+    let mut command = crate::platform::shell::command(cmd);
+    match warning {
+        Some(text) => command.env(warning::WARNING_ENV, text),
+        None => command.env_remove(warning::WARNING_ENV),
+    };
+    let child = command.stdin(std::process::Stdio::piped()).spawn();
     let Ok(mut child) = child else { return 0 };
     if let Some(stdin) = child.stdin.take() {
         let mut stdin = stdin;

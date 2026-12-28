@@ -20,7 +20,7 @@ use windows::Win32::System::Threading::{
 const STILL_ACTIVE_CODE: u32 = 259;
 
 /// Closes the wrapped handle on drop, so every early return releases it.
-struct OwnedHandle(HANDLE);
+pub(super) struct OwnedHandle(pub(super) HANDLE);
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
@@ -30,12 +30,12 @@ impl Drop for OwnedHandle {
     }
 }
 
-fn open_limited(pid: u32) -> Option<OwnedHandle> {
+pub(super) fn open_limited(pid: u32) -> Option<OwnedHandle> {
     unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok().map(OwnedHandle)
 }
 
 /// One Toolhelp snapshot parsed into a pid -> parent pid map.
-fn parent_map() -> HashMap<u32, u32> {
+pub(super) fn parent_map() -> HashMap<u32, u32> {
     let mut map = HashMap::new();
     let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
         return map;

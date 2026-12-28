@@ -3,6 +3,7 @@
 //! `Action`, so both OSes show the same menu with the same behaviour.
 
 use super::{Row, build_snapshot, title_segments, usage_alert, usage_lines};
+use crate::load::{Loads, top_line};
 use crate::state::{SessionState, Status};
 use crate::{config, history, notify, platform, usage};
 
@@ -57,11 +58,11 @@ pub enum Dispatched {
 }
 
 /// Menu from the live on-disk state (history, usage, config).
-pub fn build(states: Vec<SessionState>, now: u64, env: &Env) -> Menu {
+pub fn build(states: Vec<SessionState>, now: u64, env: &Env, loads: &Loads) -> Menu {
     let history = history::tail(5);
     let usage = usage::load();
     let sounds = config::load().sounds;
-    build_with(states, now, env, &history, usage.as_ref(), &sounds)
+    build_with(states, now, env, &history, usage.as_ref(), &sounds, loads)
 }
 
 /// Pure core of `build`; `history` is oldest-first, as `history::tail` returns.
@@ -72,7 +73,9 @@ pub fn build_with(
     history: &[history::Entry],
     usage: Option<&usage::Usage>,
     sounds: &config::Sounds,
+    loads: &Loads,
 ) -> Menu {
+    let top = top_submenu(loads, &states);
     let snap = build_snapshot(states, now);
     let mut items = Vec::new();
 
@@ -81,7 +84,8 @@ pub fn build_with(
     }
     for group in snap.groups {
         items.push(Item::Header(group.header));
-        for row in group.rows {
+        for mut row in group.rows {
+            loads.decorate(&mut row);
             let action = match (&row.bundle_id, row.enabled) {
                 (Some(host_id), true) => {
                     Some(Action::Focus {
@@ -110,6 +114,7 @@ pub fn build_with(
     items.extend(lines.into_iter().map(Item::Text));
 
     items.push(Item::Separator);
+    items.extend(top);
     items.push(history_submenu(history, now));
     // Completion = Stop notifications, Attention = permission / question /
     // plan ones — distinct on purpose, so they're tellable apart by ear.
@@ -126,6 +131,19 @@ pub fn build_with(
     items.push(Item::Command { title: "Restart Tachi Bar".into(), action: Action::Restart, key: None });
     items.push(Item::Command { title: "Quit Tachi Bar".into(), action: Action::Quit, key: Some('q') });
     Menu { items }
+}
+
+/// Machine-wide top processes, so a busy machine can be blamed on the right
+/// thing even when it is not a session. None until the first sample.
+fn top_submenu(loads: &Loads, states: &[SessionState]) -> Option<Item> {
+    let mut items = Vec::new();
+    for (title, procs) in [("Memory", &loads.top_mem), ("CPU", &loads.top_cpu)] {
+        if !procs.is_empty() {
+            items.push(Item::Header(title.into()));
+            items.extend(procs.iter().map(|p| Item::Text(top_line(p, states))));
+        }
+    }
+    (!items.is_empty()).then(|| Item::Submenu { title: "Top processes".into(), items })
 }
 
 fn history_submenu(entries: &[history::Entry], now: u64) -> Item {
@@ -269,7 +287,7 @@ mod tests {
 
     #[test]
     fn empty_state_top_level_order() {
-        let m = build_with(vec![], 100, &env(false), &[], None, &sounds());
+        let m = build_with(vec![], 100, &env(false), &[], None, &sounds(), &Loads::default());
         assert_eq!(
             kinds(&m),
             ["text", "sep", "header", "text", "sep", "submenu", "submenu", "submenu", "sep", "choice", "command", "command"]
@@ -287,7 +305,7 @@ mod tests {
             session("bbb222", "/r/alpha", Status::Waiting, 90, Some("com.apple.Terminal")),
             session("ccc333", "/r/beta", Status::Running, 80, Some("com.apple.Terminal")),
         ];
-        let m = build_with(states, 200, &env(false), &[], None, &sounds());
+        let m = build_with(states, 200, &env(false), &[], None, &sounds(), &Loads::default());
         assert_eq!(&kinds(&m)[..6], ["header", "session", "session", "header", "session", "sep"]);
         let Item::Session(first) = &m.items[1] else { panic!() };
         assert_eq!(first.session_id, "bbb222", "waiting outranks idle");
@@ -301,7 +319,7 @@ mod tests {
             session("aaa111", "/r/alpha", Status::Idle, 100, None),
             session("bbb222", "/r/alpha", Status::Idle, 90, Some("com.apple.Terminal")),
         ];
-        let m = build_with(states, 200, &env(false), &[], None, &sounds());
+        let m = build_with(states, 200, &env(false), &[], None, &sounds(), &Loads::default());
         let Item::Session(off) = &m.items[1] else { panic!() };
         assert!(off.action.is_none() && !off.row.enabled);
         let Item::Session(on) = &m.items[2] else { panic!() };
@@ -314,7 +332,7 @@ mod tests {
     #[test]
     fn focus_action_carries_open_path() {
         let states = vec![session("aaa111", "/r/alpha", Status::Idle, 100, Some(crate::platform::host::SAMPLE_WINDOW_PER_FOLDER_HOST))];
-        let m = build_with(states, 200, &env(false), &[], None, &sounds());
+        let m = build_with(states, 200, &env(false), &[], None, &sounds(), &Loads::default());
         let Item::Session(s) = &m.items[1] else { panic!() };
         assert_eq!(
             s.action,
@@ -324,7 +342,7 @@ mod tests {
 
     #[test]
     fn sound_choices_reflect_config() {
-        let m = build_with(vec![], 100, &env(false), &[], None, &sounds());
+        let m = build_with(vec![], 100, &env(false), &[], None, &sounds(), &Loads::default());
         let stop = submenu(&m, "Completion Sound");
         let Item::Choice { title, checked, action } = &stop[0] else { panic!() };
         assert_eq!(title, "Tachi Bark");
@@ -343,7 +361,7 @@ mod tests {
     #[test]
     fn launch_at_login_reflects_env() {
         for on in [true, false] {
-            let m = build_with(vec![], 100, &env(on), &[], None, &sounds());
+            let m = build_with(vec![], 100, &env(on), &[], None, &sounds(), &Loads::default());
             let found = m.items.iter().any(|i| {
                 matches!(i, Item::Choice { title, checked, action: Action::ToggleLaunchAtLogin }
                     if title == "Launch at Login" && *checked == on)
@@ -354,7 +372,7 @@ mod tests {
 
     #[test]
     fn history_newest_first_and_empty_placeholder() {
-        let m = build_with(vec![], 1000, &env(false), &[], None, &sounds());
+        let m = build_with(vec![], 1000, &env(false), &[], None, &sounds(), &Loads::default());
         let none = submenu(&m, "Recent notifications");
         assert!(matches!(&none[0], Item::Text(t) if t == "None yet"));
 
@@ -366,7 +384,7 @@ mod tests {
             body: body.into(),
             session_id: None,
         };
-        let m = build_with(vec![], 1000, &env(false), &[entry(100, "older"), entry(900, "newer")], None, &sounds());
+        let m = build_with(vec![], 1000, &env(false), &[entry(100, "older"), entry(900, "newer")], None, &sounds(), &Loads::default());
         let recent = submenu(&m, "Recent notifications");
         assert_eq!(recent.len(), 2);
         assert!(matches!(&recent[0], Item::Text(t) if t.ends_with("alpha \u{00B7} newer")), "newest first");
@@ -382,8 +400,29 @@ mod tests {
             updated_at: 1_000,
             writers: Default::default(),
         };
-        let m = build_with(vec![], 1_180, &env(false), &[], Some(&u), &sounds());
+        let m = build_with(vec![], 1_180, &env(false), &[], Some(&u), &sounds(), &Loads::default());
         assert_eq!(&kinds(&m)[2..6], ["header", "text", "text", "sep"]);
+    }
+
+    #[test]
+    fn load_shows_on_rows_and_in_the_top_submenu() {
+        use crate::load::{Load, TopProc};
+        let load = Load { mem: 767 * 1024 * 1024, cpu_pct: Some(4.0) };
+        let top = |name: &str, owner: Option<&str>| TopProc { name: name.into(), load, owner: owner.map(Into::into) };
+        let loads = Loads {
+            sessions: [("aaa111".to_string(), load)].into(),
+            top_mem: vec![top("docker", None), top("node", Some("aaa111"))],
+            top_cpu: vec![top("node", Some("aaa111"))],
+        };
+        let states = vec![session("aaa111", "/r/alpha", Status::Idle, 100, None)];
+        let m = build_with(states, 200, &env(false), &[], None, &sounds(), &loads);
+        assert_eq!(&kinds(&m)[..7], ["header", "session", "sep", "header", "text", "sep", "submenu"]);
+        let Item::Session(s) = &m.items[1] else { panic!() };
+        assert!(s.row.label.ends_with("767 MB"), "{}", s.row.label);
+        let top = submenu(&m, "Top processes");
+        assert_eq!(top.iter().map(kind).collect::<Vec<_>>(), ["header", "text", "text", "header", "text"]);
+        assert!(matches!(&top[1], Item::Text(t) if t == "docker \u{00B7} 767 MB \u{00B7} 4%"));
+        assert!(matches!(&top[2], Item::Text(t) if t.ends_with("alpha aaa111")));
     }
 
     #[test]

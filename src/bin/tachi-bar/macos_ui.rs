@@ -19,6 +19,7 @@ use objc2_foundation::{
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use tachi_noti::bar::menu::{self, Action, Dispatched, Item};
+use tachi_noti::load::Sampler;
 use tachi_noti::{bar, state};
 
 /// What a tagged menu item does when clicked. Session rows also carry their
@@ -35,6 +36,7 @@ pub struct Ivars {
     /// Indexed by menu item tag.
     slots: RefCell<Vec<Slot>>,
     menu_open: Cell<bool>,
+    load: RefCell<Sampler>,
 }
 
 define_class!(
@@ -93,6 +95,7 @@ impl Controller {
             menu: RefCell::new(None),
             slots: RefCell::new(Vec::new()),
             menu_open: Cell::new(false),
+            load: RefCell::new(Sampler::default()),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -155,6 +158,7 @@ impl Controller {
         let states = state::reap_dead(state::load_all());
         let (segments, alert) = menu::title(&states, now);
         self.set_title_segments(&segments, alert);
+        self.ivars().load.borrow_mut().tick(&states);
 
         if !self.ivars().menu_open.get() {
             return;
@@ -172,7 +176,8 @@ impl Controller {
                 continue;
             };
             let Some(s) = by_id.get(session_id) else { continue };
-            let row = bar::build_row(s, group_key, now);
+            let mut row = bar::build_row(s, group_key, now);
+            self.ivars().load.borrow().loads().decorate(&mut row);
             item.setTitle(&NSString::from_str(&row.label));
             item.setImage(status_image(row.status).as_deref());
             item.setToolTip(row.tooltip.map(|t| NSString::from_str(&t)).as_deref());
@@ -183,7 +188,8 @@ impl Controller {
         menu.removeAllItems();
         let now = state::now_epoch();
         let states = state::reap_dead(state::load_all());
-        let model = menu::build(states, now, &menu::Env { launch_at_login: agent::is_installed() });
+        let env = menu::Env { launch_at_login: agent::is_installed() };
+        let model = menu::build(states, now, &env, self.ivars().load.borrow().loads());
         let target: &AnyObject = self;
         let mut slots: Vec<Slot> = Vec::new();
         render(self.mtm(), target, &model.items, menu, &mut slots);

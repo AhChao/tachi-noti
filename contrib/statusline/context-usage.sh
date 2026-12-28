@@ -10,6 +10,8 @@
 # Reads only the JSON Claude Code passes on stdin plus Claude Code's own session registry
 # (<config dir>/sessions/*.json, which holds the name other sessions use to message this one);
 # no API calls, one jq call per refresh.
+# TACHI_LOAD_WARNING, set by the tachi-noti stage only while this session uses a lot of memory or
+# CPU (needs tachi-bar running), is shown in red right after the short code.
 # Short code: the hex suffix of a derived name ("kickstart-one-61" -> "61"); a renamed or
 # auto-titled session shows its whole name. Nothing is shown when the registry has no entry for this session.
 # In agy the short code is the first 8 characters of conversation_id, the ID /resume accepts.
@@ -91,8 +93,10 @@ printf '%s' "$input" | jq -r --arg reg "$reg" '
                then reset_in(now + .value.reset_in_seconds) else "" end)
             + "\u001b[0m" ]
       else [] end ) as $quota
+  | (env.TACHI_LOAD_WARNING // "") as $load
   | [
       ( if $code == null then empty else "\u001b[1;35m\($code)\u001b[0m" end ),
+      ( if $load == "" then empty else "\u001b[31m\($load)\u001b[0m" end ),
       ( if $model == null then empty
         else "\u001b[36m\($model)" + (if $effort == null then "" else "(\($effort))" end) + "\u001b[0m" end ),
       ( colour($ctx) + "ctx "

@@ -12,6 +12,7 @@ mod tooltip;
 use std::collections::HashMap;
 use tachi_noti::bar::menu::{self, Action, Dispatched, Env};
 use tachi_noti::hook::debug_log;
+use tachi_noti::load::Sampler;
 use tachi_noti::state::{self, Status};
 use tray_icon::menu::{MenuEvent, MenuId};
 use tray_icon::{TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -50,6 +51,7 @@ pub fn run() {
         menu_fp: None,
         icon_key: None,
         tip: None,
+        load: Sampler::default(),
     };
     if let Err(e) = app.create_tray() {
         debug_log(&format!("tachi-bar: cannot create the tray icon: {e}"));
@@ -99,6 +101,7 @@ struct App {
     menu_fp: Option<String>,
     icon_key: Option<(Option<Status>, bool)>,
     tip: Option<String>,
+    load: Sampler,
 }
 
 impl App {
@@ -128,7 +131,8 @@ impl App {
         let states = state::reap_dead(state::load_all());
         let now = state::now_epoch();
         let (segments, alert) = menu::title(&states, now);
-        let model = menu::build(states, now, &Env { launch_at_login: autostart::is_enabled() });
+        self.load.tick(&states);
+        let model = menu::build(states, now, &Env { launch_at_login: autostart::is_enabled() }, self.load.loads());
 
         let dot = segments.first().map(|(_, s)| *s);
         let key = (dot, alert);
